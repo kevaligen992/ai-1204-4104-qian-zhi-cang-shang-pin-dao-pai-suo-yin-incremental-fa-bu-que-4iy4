@@ -74,6 +74,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "reconciliation": {
         "price_drift_tolerance_cents": 5,
         "shelf_life_drift_minutes": 15,
+        "deviation_policy": {
+            "max_phantom_sellable_count": 2,
+            "max_phantom_sellable_ratio": 0.10,
+            "ratio_min_indexed_visible": 20,
+            "max_phantom_exposure_units": 25,
+            "wms_staleness_minutes": 30,
+            "auto_protective_takedown": True,
+            "stale_wms_blocks_auto_takedown": True,
+        },
     },
     "cache": {
         "max_entries_per_depot": 128,
@@ -231,6 +240,17 @@ CREATE TABLE IF NOT EXISTS sku_tombstones (
     PRIMARY KEY (depot_id, epoch_id, sku_id)
 );
 
+CREATE TABLE IF NOT EXISTS revocation_notice_ledger (
+    depot_id TEXT NOT NULL,
+    epoch_id TEXT NOT NULL,
+    notice_id TEXT NOT NULL,
+    sku_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    sequence_no INTEGER NOT NULL,
+    applied_ts TEXT NOT NULL,
+    PRIMARY KEY (depot_id, epoch_id, notice_id)
+);
+
 CREATE TABLE IF NOT EXISTS rollback_journal (
     rollback_id TEXT PRIMARY KEY,
     depot_id TEXT NOT NULL,
@@ -266,8 +286,12 @@ CREATE TABLE IF NOT EXISTS reconciliation_receipts (
     status TEXT NOT NULL,
     receipt_signature TEXT NOT NULL,
     payload_json TEXT NOT NULL,
+    reconciliation_key TEXT NOT NULL DEFAULT '',
     created_ts TEXT NOT NULL
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_reconciliation_receipts_key
+    ON reconciliation_receipts (depot_id, epoch_id, reconciliation_key);
 """
 
 

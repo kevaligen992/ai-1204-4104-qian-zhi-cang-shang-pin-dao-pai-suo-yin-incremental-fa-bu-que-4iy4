@@ -13,7 +13,8 @@
    - `sku_tombstones`：按 `(depot_id, epoch_id, sku_id)` 保存缺货/撤单墓碑与单调序列号 `sequence_no`。
    - `rollback_journal`：记录每次回滚的源世代、目标世代、新旧指纹与失效缓存条数。
    - `query_cache_registry`：按 `(depot_id, cache_key)` 存储查询缓存，命中时严格校验 `epoch_id`、`tombstone_version`、`cache_generation` 与 `fingerprint`。
-   - `reconciliation_receipts`：存储带 SHA-256 签名的仓级库存对账凭证。
+   - `revocation_notice_ledger`：按 `(depot_id, epoch_id, notice_id)` 记录已落地的撤单通知，保证同一批撤单重试幂等（不重复下架、不重复计数、不重复轮换指纹）。
+   - `reconciliation_receipts`：存储带 SHA-256 签名的仓级库存对账凭证；`reconciliation_key`（仓 + 世代 + 观测时刻 + 排序后的 WMS 真值）加唯一索引，同一批对账重试直接回放已签凭证。
 
 ## 2. 核心算法与不变式
 
@@ -25,6 +26,12 @@
   - BM25 通过饱和函数 `s / (s + 2.5)` 映射至 `[0, 1)`，与基于更新时间半衰期及剩余保质期的鲜度分 `[0, 1]`、归一化 RRF 分加权融合，排序键固定为 `(-final_score, -normalized_bm25, -freshness_score, sku_id)`。
 - **缺货撤单传播**：当剩余库存 `remaining_qty <= safety_stock_floor` 或原因为强撤原因（`stockout` / `order_cancel_shortage` / `cold_chain_break` / `quality_recall`）时写入墓碑并同步至预约世代，实时递增 `tombstone_version` 与 `cache_generation`。
 - **回滚与缓存失效**：回滚校验目标段 SHA-256 完整性后原子切回旧世代，可选保留活跃缺货墓碑，清空该仓 `query_cache_registry` 并递增 `cache_generation` 与轮换指纹。
+
+- **对账与保护性下架裁决**：对账在单个 `BEGIN IMMEDIATE` 写事务内一次性读取活跃世代指针、段 SHA-256 与活跃墓碑，保证对账与撤单并发的两边结果来自同一仓库批次。幽灵可售（`PHANTOM_SELLABLE`）偏差超过阈值（个数 / 可售基数占比 / 敞口件数任一越限，占比仅在可售基数 ≥ `ratio_min_indexed_visible` 时生效）时：
+  - WMS 快照新鲜（`as_of_ts - wms_observed_ts <= wms_staleness_minutes`）→ 立即保护性下架，墓碑与凭证同事务落库并轮换指纹、清空查询缓存，下一次检索即生效；
+  - WMS 快照滞后（在途调拨未入账）→ 仅出签名凭证并标记 `WMS_STALE_REQUIRES_HUMAN`，等人工复核，避免误伤可卖商品；
+  - 策略关闭自动下架 → `OVER_LIMIT_HUMAN_REVIEW` 仅出凭证。
+  裁决对象 `ProtectiveTakedownVerdict` 携带 `decision/action/reason_code/rationale/basis/thresholds/deviation_count/deviation_ratio/exposure_units/wms_staleness_minutes` 与独立 `verdict_signature`，最终凭证签名同时绑定该裁决摘要。
 
 ## 3. HTTP API 契约
 
@@ -38,7 +45,7 @@
 | `POST` | `/api/revoke` | 写入缺货/撤单墓碑并轮换指纹 | `400` / `422` |
 | `POST` | `/api/rollback` | 回滚前置仓世代并使旧缓存失效 | `409` / `422` |
 | `POST` | `/api/search` | 执行多字段 BM25 + 鲜度融合检索 | `400` / `422` |
-| `POST` | `/api/reconcile` | 对比活跃索引与 WMS 物理库存并签发对账凭证 | `400` / `422` |
+| `POST` | `/api/reconcile` | 对比活跃索引与 WMS 物理库存并签发对账凭证；支持 `wms_observed_ts`、`apply_protective_takedown`，返回 `reconciled_batch` 与 `current_batch` | `400` / `422` |
 
 ## 4. CLI 子命令契约
 

@@ -70,6 +70,7 @@ class RevocationBatchReceipt:
     revoked_skus: tuple[str, ...]
     restored_skus: tuple[str, ...]
     skipped_stale_notices: tuple[str, ...]
+    duplicated_notices: tuple[str, ...]
     ignored_above_floor_notices: tuple[str, ...]
     tombstone_version: int
     cache_generation: int
@@ -83,6 +84,7 @@ class RevocationBatchReceipt:
             "revoked_skus": list(self.revoked_skus),
             "restored_skus": list(self.restored_skus),
             "skipped_stale_notices": list(self.skipped_stale_notices),
+            "duplicated_notices": list(self.duplicated_notices),
             "ignored_above_floor_notices": list(self.ignored_above_floor_notices),
             "tombstone_version": self.tombstone_version,
             "cache_generation": self.cache_generation,

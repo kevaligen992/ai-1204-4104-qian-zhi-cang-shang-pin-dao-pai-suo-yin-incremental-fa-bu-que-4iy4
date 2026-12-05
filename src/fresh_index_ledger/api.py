@@ -147,12 +147,24 @@ class LedgerApplication:
     def handle_reconcile(self, payload: dict[str, Any]) -> dict[str, Any]:
         depot_id = str(payload["depot_id"])
         as_of_ts = str(payload.get("as_of_ts") or DeltaIngestService.now_utc_iso())
+        wms_observed_ts = payload.get("wms_observed_ts")
         physical_skus = list(payload.get("physical_skus") or ())
-        receipt = self.reconciler.reconcile_depot(depot_id, physical_skus, as_of_ts)
+        apply_takedown = bool(payload.get("apply_protective_takedown", True))
+        batch_before = self.reconciler.snapshot_active_batch(depot_id)
+        receipt = self.reconciler.reconcile_depot(
+            depot_id,
+            physical_skus,
+            as_of_ts,
+            wms_observed_ts=str(wms_observed_ts) if wms_observed_ts else None,
+            apply_takedown=apply_takedown,
+        )
+        batch_after = self.reconciler.snapshot_active_batch(depot_id)
         audit = self.reconciler.build_audit_trail(depot_id)
         return {
             "receipt": receipt.to_dict(),
             "signature_verified": self.reconciler.verify_receipt_signature(receipt),
+            "reconciled_batch": batch_before,
+            "current_batch": batch_after,
             "audit_trail": audit.to_dict(),
         }
 

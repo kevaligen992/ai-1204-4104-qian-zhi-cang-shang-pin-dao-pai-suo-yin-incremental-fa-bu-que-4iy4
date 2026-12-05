@@ -1,4 +1,4 @@
-"""Inventory-vs-segment reconciliation algorithm and cryptographic receipt signing."""
+"""Inventory-vs-segment reconciliation algorithm, protective takedown adjudication, and signing."""
 
 from __future__ import annotations
 
@@ -10,7 +10,20 @@ from fresh_index_ledger.core.epoch_db import (
     parse_iso_utc,
 )
 
-from .contracts import DepotInventoryTruth, ReconciliationReceipt, SkuDiscrepancy
+from .contracts import DepotInventoryTruth, ProtectiveTakedownVerdict, ReconciliationReceipt, SkuDiscrepancy
+
+PHANTOM_SELLABLE_KIND = "PHANTOM_SELLABLE"
+PROTECTIVE_REASON = "reconcile_phantom_sellable"
+
+DEFAULT_DEVIATION_POLICY: dict[str, Any] = {
+    "max_phantom_sellable_count": 2,
+    "max_phantom_sellable_ratio": 0.10,
+    "ratio_min_indexed_visible": 20,
+    "max_phantom_exposure_units": 25,
+    "wms_staleness_minutes": 30,
+    "auto_protective_takedown": True,
+    "stale_wms_blocks_auto_takedown": True,
+}
 
 
 def _window_active_at(doc: dict[str, Any], as_of_ts: str) -> bool:
@@ -50,8 +63,9 @@ def sign_reconciliation_body(
     revoked_count: int,
     status: str,
     discrepancies: tuple[SkuDiscrepancy, ...],
+    protective_action: ProtectiveTakedownVerdict | None = None,
 ) -> str:
-    """Generate deterministic SHA-256 signature binding receipt counts, fingerprint, and diffs."""
+    """Generate deterministic SHA-256 signature binding receipt counts, fingerprint, diffs, and verdict."""
     body = {
         "depot_id": depot_id,
         "epoch_id": epoch_id,
@@ -63,8 +77,234 @@ def sign_reconciliation_body(
         "revoked_count": revoked_count,
         "status": status,
         "discrepancies": [d.to_dict() for d in discrepancies],
+        "protective_action": protective_action.to_dict() if protective_action is not None else None,
     }
     return canonical_sha256(body)
+
+
+def sign_protective_verdict_body(
+    depot_id: str,
+    epoch_id: str,
+    segment_id: str,
+    fingerprint: str,
+    as_of_ts: str,
+    decision: str,
+    action: str,
+    over_limit: bool,
+    reason_code: str,
+    basis: tuple[dict[str, Any], ...],
+    deviation_count: int,
+    deviation_ratio: float,
+    exposure_units: int,
+    thresholds: dict[str, Any],
+    wms_staleness_minutes: float,
+    wms_fresh: bool,
+    takedown_sku_ids: tuple[str, ...],
+    suppressed_reason: str | None,
+) -> str:
+    """Bind the adjudication inputs, thresholds, and chosen action into one deterministic digest."""
+    body = {
+        "depot_id": depot_id,
+        "epoch_id": epoch_id,
+        "segment_id": segment_id,
+        "fingerprint": fingerprint,
+        "as_of_ts": as_of_ts,
+        "decision": decision,
+        "action": action,
+        "over_limit": over_limit,
+        "reason_code": reason_code,
+        "basis": [dict(item) for item in basis],
+        "deviation_count": deviation_count,
+        "deviation_ratio": deviation_ratio,
+        "exposure_units": exposure_units,
+        "thresholds": dict(thresholds),
+        "wms_staleness_minutes": wms_staleness_minutes,
+        "wms_fresh": wms_fresh,
+        "takedown_sku_ids": list(takedown_sku_ids),
+        "suppressed_reason": suppressed_reason,
+    }
+    return canonical_sha256(body)
+
+
+def _phantom_exposure_basis(discrepancies: tuple[SkuDiscrepancy, ...]) -> tuple[dict[str, Any], ...]:
+    """Extract per-SKU phantom sellable exposure evidence used to explain the verdict."""
+    basis: list[dict[str, Any]] = []
+    for item in discrepancies:
+        if item.kind != PHANTOM_SELLABLE_KIND:
+            continue
+        indexed = item.indexed_value if isinstance(item.indexed_value, dict) else {}
+        physical = item.physical_value if isinstance(item.physical_value, dict) else {}
+        basis.append(
+            {
+                "sku_id": item.sku_id,
+                "indexed_stock_qty": int(indexed.get("stock_qty", 0)),
+                "physical_sellable_qty": int(physical.get("sellable_qty", 0)),
+                "safety_floor": int(physical.get("safety_floor", 0)),
+            }
+        )
+    return tuple(basis)
+
+
+def adjudicate_protective_takedown(
+    depot_id: str,
+    epoch_id: str,
+    segment_id: str,
+    fingerprint: str,
+    as_of_ts: str,
+    discrepancies: tuple[SkuDiscrepancy, ...],
+    indexed_visible_count: int,
+    config: dict[str, Any],
+    wms_observed_ts: str | None,
+    already_revoked_skus: frozenset[str],
+    apply_takedown: bool,
+) -> ProtectiveTakedownVerdict:
+    """Decide whether over-limit phantom-sellable drift warrants immediate protective delisting or receipt-only.
+
+    Trade-off encoded here: automatic takedown stops oversell loss instantly but can wrongly hide sellable
+    goods when WMS lags in-transit replenishment, so stale WMS evidence blocks auto-takedown; receipt-only
+    avoids that false hit at the cost of continuing the oversell until a human resolves it.
+    """
+    rec_cfg = config.get("reconciliation", {})
+    policy = dict(DEFAULT_DEVIATION_POLICY)
+    policy.update(dict(rec_cfg.get("deviation_policy", {}) or {}))
+    max_count = int(policy["max_phantom_sellable_count"])
+    max_ratio = float(policy["max_phantom_sellable_ratio"])
+    ratio_min_visible = int(policy["ratio_min_indexed_visible"])
+    max_units = int(policy["max_phantom_exposure_units"])
+    staleness_limit = float(policy["wms_staleness_minutes"])
+    auto_takedown_enabled = bool(policy["auto_protective_takedown"])
+    stale_blocks = bool(policy["stale_wms_blocks_auto_takedown"])
+    thresholds = {
+        "max_phantom_sellable_count": max_count,
+        "max_phantom_sellable_ratio": max_ratio,
+        "ratio_min_indexed_visible": ratio_min_visible,
+        "max_phantom_exposure_units": max_units,
+        "wms_staleness_minutes": staleness_limit,
+        "auto_protective_takedown": auto_takedown_enabled,
+        "stale_wms_blocks_auto_takedown": stale_blocks,
+    }
+
+    basis = _phantom_exposure_basis(discrepancies)
+    deviation_count = len(basis)
+    exposure_units = sum(max(0, int(item["indexed_stock_qty"])) for item in basis)
+    denominator = max(1, indexed_visible_count)
+    deviation_ratio = round(deviation_count / float(denominator), 6)
+    # The ratio cap only makes sense once the catalog is large enough to have a meaningful denominator;
+    # tiny depots would otherwise trip 100% on a single phantom and auto-delist sellable goods.
+    ratio_breached = indexed_visible_count >= ratio_min_visible and deviation_ratio > max_ratio
+    over_limit = deviation_count > max_count or ratio_breached or exposure_units > max_units
+
+    nov = parse_iso_utc(as_of_ts)
+    if wms_observed_ts:
+        staleness_minutes = round(max(0.0, (nov - parse_iso_utc(wms_observed_ts)).total_seconds() / 60.0), 3)
+        wms_fresh = staleness_minutes <= staleness_limit
+        basis = basis + (
+            {
+                "wms_observed_ts": format_iso_utc(parse_iso_utc(wms_observed_ts)),
+                "wms_staleness_minutes": staleness_minutes,
+                "staleness_limit_minutes": staleness_limit,
+            },
+        )
+    else:
+        staleness_minutes = 0.0
+        wms_fresh = True
+
+    takedown_targets = tuple(item["sku_id"] for item in _phantom_exposure_basis(discrepancies))
+    pending_targets = tuple(sku for sku in takedown_targets if sku not in already_revoked_skus)
+
+    if not over_limit:
+        decision = "WITHIN_LIMIT"
+        action = "RECEIPT_ONLY"
+        reason_code = "DEVIATION_WITHIN_LIMIT"
+        rationale = (
+            f"偏差 {deviation_count} 个 SKU / 比例 {deviation_ratio:.2%} / 敞口 {exposure_units} 件 "
+            f"未超过上限（{max_count} 个、{max_ratio:.0%}（可售基数 ≥{ratio_min_visible} 时生效）、{max_units} 件），"
+            "仅保留签名凭证，无需下架。"
+        )
+        suppressed_reason = None
+        applied = False
+    elif not auto_takedown_enabled:
+        decision = "OVER_LIMIT_HUMAN_REVIEW"
+        action = "RECEIPT_ONLY"
+        reason_code = "AUTO_TAKEDOWN_DISABLED"
+        rationale = "偏差超过上限，但自动保护性下架已被策略关闭，保留凭证并等待人工处置。"
+        suppressed_reason = "auto_takedown_disabled_by_policy"
+        applied = False
+    elif stale_blocks and not wms_fresh:
+        decision = "OVER_LIMIT_STALE_WMS"
+        action = "RECEIPT_ONLY"
+        reason_code = "WMS_STALE_REQUIRES_HUMAN"
+        rationale = (
+            f"偏差超过上限，但 WMS 库存快照已滞后 {staleness_minutes} 分钟（阈值 {staleness_limit} 分钟），"
+            "在途调拨可能尚未入账，自动下架会误伤可卖商品，故仅留凭证等人工复核。"
+        )
+        suppressed_reason = "wms_snapshot_stale"
+        applied = False
+    elif apply_takedown and not pending_targets:
+        decision = "OVER_LIMIT_PROTECTIVE_TAKEDOWN"
+        action = "PROTECTIVE_TAKEDOWN"
+        reason_code = "ALREADY_PROTECTED"
+        rationale = "偏差超过上限，全部敞口 SKU 已在墓碑中，本次不重复下架，仅补齐幂等凭证。"
+        suppressed_reason = None
+        applied = False
+    elif apply_takedown:
+        decision = "OVER_LIMIT_PROTECTIVE_TAKEDOWN"
+        action = "PROTECTIVE_TAKEDOWN"
+        reason_code = "AUTO_TAKEDOWN_APPLIED"
+        rationale = (
+            f"偏差 {deviation_count} 个 SKU / 比例 {deviation_ratio:.2%} / 敞口 {exposure_units} 件 超过上限"
+            f"（{max_count} 个、{max_ratio:.0%}（可售基数 ≥{ratio_min_visible} 时生效）、{max_units} 件），"
+            f"WMS 快照新鲜（滞后 {staleness_minutes} 分钟），"
+            "立即保护性下架以阻止超卖。"
+        )
+        suppressed_reason = None
+        applied = True
+    else:
+        decision = "OVER_LIMIT_PROTECTIVE_TAKEDOWN"
+        action = "PROTECTIVE_TAKEDOWN"
+        reason_code = "AUTO_TAKEDOWN_NOT_APPLIED"
+        rationale = "偏差超过上限并裁定需保护性下架，但本次调用未启用落地下架，需在事务内执行。"
+        suppressed_reason = "takedown_not_applied"
+        applied = False
+
+    signature = sign_protective_verdict_body(
+        depot_id=depot_id,
+        epoch_id=epoch_id,
+        segment_id=segment_id,
+        fingerprint=fingerprint,
+        as_of_ts=as_of_ts,
+        decision=decision,
+        action=action,
+        over_limit=over_limit,
+        reason_code=reason_code,
+        basis=basis,
+        deviation_count=deviation_count,
+        deviation_ratio=deviation_ratio,
+        exposure_units=exposure_units,
+        thresholds=thresholds,
+        wms_staleness_minutes=staleness_minutes,
+        wms_fresh=wms_fresh,
+        takedown_sku_ids=takedown_targets,
+        suppressed_reason=suppressed_reason,
+    )
+    return ProtectiveTakedownVerdict(
+        decision=decision,
+        action=action,
+        over_limit=over_limit,
+        reason_code=reason_code,
+        rationale=rationale,
+        basis=basis,
+        deviation_count=deviation_count,
+        deviation_ratio=deviation_ratio,
+        exposure_units=exposure_units,
+        thresholds=thresholds,
+        wms_staleness_minutes=staleness_minutes,
+        wms_fresh=wms_fresh,
+        takedown_sku_ids=takedown_targets,
+        applied=applied,
+        suppressed_reason=suppressed_reason,
+        verdict_signature=signature,
+    )
 
 
 def reconcile_segment_against_wms(
@@ -77,8 +317,14 @@ def reconcile_segment_against_wms(
     physical_truth: tuple[DepotInventoryTruth, ...],
     as_of_ts: str,
     config: dict[str, Any],
-) -> ReconciliationReceipt:
-    """Compare live visible inverted segment SKUs against front-depot physical WMS truth."""
+    wms_observed_ts: str | None = None,
+    apply_takedown: bool = False,
+) -> tuple[ReconciliationReceipt, ProtectiveTakedownVerdict]:
+    """Compare live visible inverted segment SKUs against front-depot physical WMS truth.
+
+    Returns the unsigned receipt body plus the protective-takedown verdict so the caller can apply
+    tombstones inside the same SQLite write transaction before counter-signing the final receipt.
+    """
     norm_ts = format_iso_utc(parse_iso_utc(as_of_ts))
     rev_cfg = config.get("revocation", {})
     rec_cfg = config.get("reconciliation", {})
@@ -163,21 +409,22 @@ def reconcile_segment_against_wms(
     else:
         status = "MINOR_DRIFT"
 
-    signature = sign_reconciliation_body(
+    verdict = adjudicate_protective_takedown(
         depot_id=depot_id,
         epoch_id=epoch_id,
         segment_id=segment_id,
         fingerprint=fingerprint,
         as_of_ts=norm_ts,
-        indexed_visible_count=len(visible_docs),
-        physical_sellable_count=len(sellable_wms),
-        revoked_count=len(revoked_skus),
-        status=status,
         discrepancies=discrepancy_tuple,
+        indexed_visible_count=len(visible_docs),
+        config=config,
+        wms_observed_ts=wms_observed_ts,
+        already_revoked_skus=revoked_skus,
+        apply_takedown=apply_takedown,
     )
-    receipt_id = "rcp-" + signature[:16]
-    return ReconciliationReceipt(
-        receipt_id=receipt_id,
+
+    receipt = ReconciliationReceipt(
+        receipt_id="",
         depot_id=depot_id,
         epoch_id=epoch_id,
         segment_id=segment_id,
@@ -188,5 +435,42 @@ def reconcile_segment_against_wms(
         revoked_count=len(revoked_skus),
         status=status,
         discrepancies=discrepancy_tuple,
+        receipt_signature="",
+        protective_action=verdict,
+    )
+    return receipt, verdict
+
+
+def counter_sign_receipt(
+    receipt: ReconciliationReceipt,
+    revoked_count: int | None = None,
+) -> ReconciliationReceipt:
+    """Sign (or re-sign) a receipt after any in-transaction protective takedown has been applied."""
+    signature = sign_reconciliation_body(
+        depot_id=receipt.depot_id,
+        epoch_id=receipt.epoch_id,
+        segment_id=receipt.segment_id,
+        fingerprint=receipt.fingerprint,
+        as_of_ts=receipt.as_of_ts,
+        indexed_visible_count=receipt.indexed_visible_count,
+        physical_sellable_count=receipt.physical_sellable_count,
+        revoked_count=receipt.revoked_count if revoked_count is None else revoked_count,
+        status=receipt.status,
+        discrepancies=receipt.discrepancies,
+        protective_action=receipt.protective_action,
+    )
+    return ReconciliationReceipt(
+        receipt_id="rcp-" + signature[:16],
+        depot_id=receipt.depot_id,
+        epoch_id=receipt.epoch_id,
+        segment_id=receipt.segment_id,
+        fingerprint=receipt.fingerprint,
+        as_of_ts=receipt.as_of_ts,
+        indexed_visible_count=receipt.indexed_visible_count,
+        physical_sellable_count=receipt.physical_sellable_count,
+        revoked_count=receipt.revoked_count if revoked_count is None else revoked_count,
+        status=receipt.status,
+        discrepancies=receipt.discrepancies,
         receipt_signature=signature,
+        protective_action=receipt.protective_action,
     )

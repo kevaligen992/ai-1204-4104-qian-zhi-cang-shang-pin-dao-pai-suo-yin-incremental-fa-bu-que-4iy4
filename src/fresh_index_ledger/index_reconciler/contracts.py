@@ -47,6 +47,48 @@ class SkuDiscrepancy:
 
 
 @dataclass(frozen=True)
+class ProtectiveTakedownVerdict:
+    """Signed decision on whether an over-limit deviation triggers immediate protective delisting."""
+
+    decision: str
+    action: str
+    over_limit: bool
+    reason_code: str
+    rationale: str
+    basis: tuple[dict[str, Any], ...]
+    deviation_count: int
+    deviation_ratio: float
+    exposure_units: int
+    thresholds: dict[str, Any]
+    wms_staleness_minutes: float
+    wms_fresh: bool
+    takedown_sku_ids: tuple[str, ...]
+    applied: bool
+    suppressed_reason: str | None
+    verdict_signature: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "decision": self.decision,
+            "action": self.action,
+            "over_limit": self.over_limit,
+            "reason_code": self.reason_code,
+            "rationale": self.rationale,
+            "basis": [dict(item) for item in self.basis],
+            "deviation_count": self.deviation_count,
+            "deviation_ratio": self.deviation_ratio,
+            "exposure_units": self.exposure_units,
+            "thresholds": dict(self.thresholds),
+            "wms_staleness_minutes": self.wms_staleness_minutes,
+            "wms_fresh": self.wms_fresh,
+            "takedown_sku_ids": list(self.takedown_sku_ids),
+            "applied": self.applied,
+            "suppressed_reason": self.suppressed_reason,
+            "verdict_signature": self.verdict_signature,
+        }
+
+
+@dataclass(frozen=True)
 class ReconciliationReceipt:
     """Cryptographically signed reconciliation voucher for a front depot epoch."""
 
@@ -62,6 +104,7 @@ class ReconciliationReceipt:
     status: str
     discrepancies: tuple[SkuDiscrepancy, ...]
     receipt_signature: str
+    protective_action: ProtectiveTakedownVerdict | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -77,6 +120,7 @@ class ReconciliationReceipt:
             "discrepancy_count": len(self.discrepancies),
             "status": self.status,
             "discrepancies": [item.to_dict() for item in self.discrepancies],
+            "protective_action": self.protective_action.to_dict() if self.protective_action is not None else None,
             "receipt_signature": self.receipt_signature,
         }
 

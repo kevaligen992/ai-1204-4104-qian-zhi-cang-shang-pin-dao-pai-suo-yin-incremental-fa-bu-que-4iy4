@@ -3,6 +3,7 @@
 from .contracts import (
     AuditTrailSummary,
     DepotInventoryTruth,
+    ProtectiveTakedownVerdict,
     ReconciliationReceipt,
     SkuDiscrepancy,
 )
@@ -12,6 +13,7 @@ __all__ = [
     "AuditTrailSummary",
     "DepotInventoryTruth",
     "IndexReconcilerService",
+    "ProtectiveTakedownVerdict",
     "ReconciliationReceipt",
     "SkuDiscrepancy",
 ]

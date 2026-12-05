@@ -38,5 +38,6 @@
       "price_cents": 1590,
       "shelf_life_minutes": 5040
     }
-  ]
+  ],
+  "wms_observed_ts": "2026-12-04T12:18:00Z"
 }

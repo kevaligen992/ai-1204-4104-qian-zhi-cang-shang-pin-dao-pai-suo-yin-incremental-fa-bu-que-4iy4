@@ -29,7 +29,16 @@
   },
   "reconciliation": {
     "price_drift_tolerance_cents": 5,
-    "shelf_life_drift_minutes": 15
+    "shelf_life_drift_minutes": 15,
+    "deviation_policy": {
+      "max_phantom_sellable_count": 2,
+      "max_phantom_sellable_ratio": 0.1,
+      "ratio_min_indexed_visible": 20,
+      "max_phantom_exposure_units": 25,
+      "wms_staleness_minutes": 30,
+      "auto_protective_takedown": true,
+      "stale_wms_blocks_auto_takedown": true
+    }
   },
   "cache": {
     "max_entries_per_depot": 128
